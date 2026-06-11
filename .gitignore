@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environment
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Runtime artifacts
+logs/*.log
+auth-state.json
+
+# Screenshots (debug artifacts)
+*.png
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Project-specific debug files
+console-sniper.js
+diag_test.py
+find_products.py
+test_*.py
+try_params.py
+snap-buy.py
+snap-dom.py
+snap_api.py
+seckill-tampermonkey.user.js
+log.log
+test_output.txt
+执行指南.md
