@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
 r"""
-腾讯云秒杀 — v20 纯API版
-==========================
-
-v20 关键改进(基于v19实战复盘):
 1. 整点瞬间 prepare-do + do-goods 并行发出
    - v19: 整点→等prepare-do 610ms→发do-goods→等5508ms = 总6120ms
    - v20: 整点→prepare-do和do-goods同时发→最快结果回来即可
@@ -40,12 +36,18 @@ from pathlib import Path
 
 from playwright.async_api import async_playwright
 
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 # ============================================================
 # 配置
 # ============================================================
 
 CDP_URL = "http://127.0.0.1:9222"
-ACTIVITY_ID = 163657332947307
+ACTIVITY_ID = 164461404341040
 
 SECKILL_HOURS = [10, 15]
 
@@ -54,11 +56,14 @@ REGIONS = {4: "上海", 1: "北京", 8: "广州"}
 REGION_PRIORITY = [4, 1, 8]
 
 # 并行轮询: 每轮同时发多少个地域
-MAX_PARALLEL_REGIONS = 3
-# 最大轮次(每轮3个地域并行)
+# 首波使用两个地域，降低同一账号在整点同时发三单的限流概率。
+MAX_PARALLEL_REGIONS = 2
+# 最大轮次
 MAX_BATCH_ROUNDS = 5
 # 轮间间隔(秒)
 BATCH_INTERVAL = 2.0
+TERMINAL_PREPARE_CODES = {1100104, 1100136}
+TERMINAL_DO_GOODS_CODES = {600001, 1100104}
 
 # imageId策略顺序:
 # None = 不发imageId(让服务器默认)
@@ -108,6 +113,37 @@ def close_log():
 # ============================================================
 
 _csrf_token = ""
+_server_time_offset_seconds = 0.0
+
+
+def server_now() -> datetime:
+    """返回按活动服务器时间校准后的本地时间。"""
+    return datetime.fromtimestamp(time.time() + _server_time_offset_seconds)
+
+
+def ordered_regions(available_region_ids: list) -> list:
+    """按配置优先级排序，并保留活动接口新增的地域。"""
+    available = list(dict.fromkeys(available_region_ids))
+    available_set = set(available)
+    prioritized = [
+        region_id for region_id in REGION_PRIORITY if region_id in available_set
+    ]
+    return prioritized + [
+        region_id for region_id in available if region_id not in REGION_PRIORITY
+    ]
+
+
+def region_batch(regions: list, batch_index: int) -> list:
+    """从优先级列表轮换选取本轮地域，且不超过并发上限。"""
+    if not regions:
+        return []
+
+    batch_size = min(max(1, MAX_PARALLEL_REGIONS), len(regions))
+    start = (batch_index * batch_size) % len(regions)
+    return [
+        regions[(start + offset) % len(regions)]
+        for offset in range(batch_size)
+    ]
 
 def calc_csrf_code(skey: str) -> int:
     """腾讯云getCsrfCode算法"""
@@ -220,11 +256,15 @@ async def connect_chrome():
         sys.exit(1)
 
     pages = context.pages
-    target_page = None
-    for pg in pages:
-        if "cloud.tencent.com" in pg.url:
-            target_page = pg
-            break
+    target_page = next((
+        pg for pg in pages
+        if "cloud.tencent.com/act/pro/" in pg.url
+        and ("featured-" in pg.url or "#MS" in pg.url)
+    ), None)
+    if not target_page:
+        target_page = next((
+            pg for pg in pages if "cloud.tencent.com" in pg.url
+        ), None)
     if not target_page:
         target_page = pages[0] if pages else None
     if not target_page:
@@ -448,11 +488,11 @@ async def discover_image_ids(page) -> list:
 # 查询秒杀商品
 # ============================================================
 
-async def query_seckill_by_date(page) -> list:
+async def query_seckill_by_date(page, activity_id) -> list:
     result = await api_fetch(page,
         "https://act-api.cloud.tencent.com/dianshi/query-seckill-by-date",
         {
-            "activity_id": ACTIVITY_ID,
+            "activity_id": activity_id,
             "preview": 0,
             "seckill_type": "block",
             "goods_type": "goods",
@@ -494,6 +534,20 @@ async def query_seckill_by_date(page) -> list:
 
     extract_goods(raw_data)
 
+    deduplicated = {}
+    for goods in all_goods:
+        act_id = goods.get("act_id")
+        key = act_id if act_id is not None else id(goods)
+        existing = deduplicated.get(key)
+        existing_limits = (
+            existing.get("$goods", {}).get("limits", {})
+            if isinstance(existing, dict) else {}
+        )
+        current_limits = goods.get("$goods", {}).get("limits", {})
+        if existing is None or (not existing_limits and current_limits):
+            deduplicated[key] = goods
+    all_goods = list(deduplicated.values())
+
     log(f"  找到 {len(all_goods)} 个商品")
 
     lighthouse_goods = []
@@ -524,15 +578,55 @@ async def query_seckill_by_date(page) -> list:
     return lighthouse_goods if lighthouse_goods else all_goods
 
 
+def extract_goods_config(goods_list: list) -> dict | None:
+    for item in goods_list:
+        if not isinstance(item, dict):
+            continue
+        product_name = item.get("product_name", "")
+        if not isinstance(product_name, str) or "lighthouse" not in product_name.lower():
+            continue
+
+        goods = item.get("$goods", {})
+        limits = goods.get("limits", {}) if isinstance(goods, dict) else {}
+        type_info = limits.get("type", {}) if isinstance(limits, dict) else {}
+        region_info = limits.get("regionId", {}) if isinstance(limits, dict) else {}
+
+        goods_type = ""
+        constraint = type_info.get("constraint", {}) if isinstance(type_info, dict) else {}
+        if isinstance(constraint, dict):
+            for type_list in constraint.get("value", {}).values():
+                if isinstance(type_list, list) and type_list:
+                    goods_type = type_list[0]
+                    break
+
+        region_ids = []
+        constraint = region_info.get("constraint", {}) if isinstance(region_info, dict) else {}
+        if isinstance(constraint, dict):
+            for region_list in constraint.get("value", {}).values():
+                if isinstance(region_list, list) and region_list:
+                    region_ids = region_list
+                    break
+
+        return {
+            "activity_id": item.get("activity_id") or goods.get("activity_id"),
+            "act_id": item.get("act_id") or goods.get("act_id"),
+            "available": item.get("available"),
+            "goods_limits": limits,
+            "goods_type": goods_type,
+            "region_ids": region_ids,
+        }
+    return None
+
+
 # ============================================================
 # check-available
 # ============================================================
 
-async def check_available(page, act_id, region_ids: list) -> dict:
+async def check_available(page, activity_id, act_id, region_ids: list) -> dict:
     result = await api_fetch(page,
         "https://act-api.cloud.tencent.com/dianshi/check-available",
         {
-            "activity_id": ACTIVITY_ID,
+            "activity_id": activity_id,
             "goods": [{"act_id": act_id, "region_id": region_ids}],
             "preview": 0,
         }
@@ -545,15 +639,25 @@ async def check_available(page, act_id, region_ids: list) -> dict:
 # ============================================================
 
 async def get_server_time(page) -> int:
+    global _server_time_offset_seconds
+
+    request_started = time.time()
     result = await api_fetch(page,
         "https://act-api.cloud.tencent.com/dianshi/get-now",
         {}
     )
+    response_received = time.time()
     data = result.get("data", {})
     if data and data.get("code") == 0:
         server_ts = data.get("data", 0)
-        log(f"  服务器时间: {server_ts}")
-        return server_ts
+        if server_ts:
+            midpoint = (request_started + response_received) / 2
+            _server_time_offset_seconds = server_ts / 1000 - midpoint
+            log(
+                f"  服务器时间: {server_ts} "
+                f"(本地偏差{_server_time_offset_seconds * 1000:+.0f}ms)"
+            )
+            return server_ts
     return 0
 
 
@@ -561,12 +665,12 @@ async def get_server_time(page) -> int:
 # prepare-do
 # ============================================================
 
-async def prepare_do(page, act_id) -> dict:
+async def prepare_do(page, activity_id, act_id) -> dict:
     t0 = time.time()
     result = await api_fetch(page,
         "https://act-api.cloud.tencent.com/dianshi/prepare-do",
         {
-            "activity_id": ACTIVITY_ID,
+            "activity_id": activity_id,
             "act_id": act_id,
             "preview": 0,
             "from_channel": "",
@@ -595,7 +699,7 @@ async def prepare_do(page, act_id) -> dict:
 # do-goods — 单地域(保留用于dry-run)
 # ============================================================
 
-async def do_goods(page, act_id, region_id: int,
+async def do_goods(page, activity_id, act_id, region_id: int,
                    image_id=None, goods_type: str = "") -> dict:
     """发送do-goods下单请求。image_id=None时不带imageId字段。"""
     goods_param = {
@@ -614,7 +718,7 @@ async def do_goods(page, act_id, region_id: int,
         goods_param["type"] = goods_type
 
     body = {
-        "activity_id": ACTIVITY_ID,
+        "activity_id": activity_id,
         "goods": [{
             "act_id": act_id,
             "type": "lighthouse_v5",
@@ -626,7 +730,7 @@ async def do_goods(page, act_id, region_id: int,
             "fromChannel": "",
             "fromSales": "",
             "isAgentClient": False,
-            "fromUrl": "https://cloud.tencent.com/act/pro/warmup-202606#MS",
+            "fromUrl": page.url,
             "agent_key": "",
         },
     }
@@ -676,7 +780,7 @@ async def do_goods(page, act_id, region_id: int,
 # do-goods batch — 三地域并行(Promise.all)
 # ============================================================
 
-async def do_goods_batch(page, act_id, region_ids: list,
+async def do_goods_batch(page, activity_id, act_id, region_ids: list,
                          image_id=None, goods_type: str = "") -> list:
     """并行发送多个地域的do-goods请求。
     用Promise.all在浏览器内同时发3个fetch，比串行快3倍。
@@ -702,7 +806,7 @@ async def do_goods_batch(page, act_id, region_ids: list,
             goods_param["type"] = goods_type
 
         body = {
-            "activity_id": ACTIVITY_ID,
+            "activity_id": activity_id,
             "goods": [{
                 "act_id": act_id,
                 "type": "lighthouse_v5",
@@ -714,7 +818,7 @@ async def do_goods_batch(page, act_id, region_ids: list,
                 "fromChannel": "",
                 "fromSales": "",
                 "isAgentClient": False,
-                "fromUrl": "https://cloud.tencent.com/act/pro/warmup-202606#MS",
+                "fromUrl": page.url,
                 "agent_key": "",
             },
         }
@@ -869,7 +973,10 @@ async def main():
     _open_log()
     log("=" * 60)
     log("  腾讯云秒杀 — v20 纯API版")
-    log("  策略: prepare-do+do-goods并行 + imageId动态发现 + 三地域并行")
+    log(
+        "  策略: prepare-do+do-goods并行 + imageId动态发现 + "
+        f"每批最多{MAX_PARALLEL_REGIONS}地域"
+    )
     if dry_run:
         log("  模式: --dry-run (只查询不购买)")
     elif run_now:
@@ -886,43 +993,52 @@ async def main():
     # ---- 设置CSRF头注入 ----
     await setup_csrf_injection(page)
 
+    # 从React fiber优先提取当前页面的activity_id和act_id
+    log("从React fiber提取活动参数...")
+    react_findings = await extract_act_id_from_react(page)
+    activity_id = ACTIVITY_ID
+    react_act_id = None
+    for f in react_findings:
+        fd = f.get('fiberData') or {}
+        if not isinstance(fd, dict):
+            continue
+        if fd.get("activity_id"):
+            activity_id = int(fd["activity_id"])
+        if fd.get("act_id"):
+            react_act_id = int(fd["act_id"])
+        if react_act_id:
+            log(f"  ★ React fiber: activity_id={activity_id}, act_id={react_act_id}")
+            break
+
+    log(f"使用activity_id={activity_id}")
+
     # ---- 查询商品信息 ----
     log("查询秒杀商品信息...")
-    goods_list = await query_seckill_by_date(page)
+    goods_list = await query_seckill_by_date(page, activity_id)
+    goods_config = extract_goods_config(goods_list)
 
     # 获取服务器时间
     log("获取服务器时间...")
     await get_server_time(page)
 
-    # 从React fiber提取act_id
-    log("从React fiber提取act_id...")
-    react_findings = await extract_act_id_from_react(page)
-    react_act_id = None
-    for f in react_findings:
-        fd = f.get('fiberData') or {}
-        if isinstance(fd, dict) and fd.get('act_id'):
-            react_act_id = fd['act_id']
-            log(f"  ★ React fiber: act_id={react_act_id}")
-            break
-
-    # 确定目标act_id和参数
     target_act_id = None
     goods_limits = {}
+    goods_type = ""
+    region_ids = []
 
-    for item in goods_list:
-        if not isinstance(item, dict):
-            continue
-        gtype = item.get("product_name", "")
-        if isinstance(gtype, str) and "lighthouse" in gtype.lower():
-            act_id = item.get("act_id")
-            limits = item.get("$goods", {}).get("limits", {})
-            if act_id:
-                target_act_id = act_id
-                goods_limits = limits
-                log(f"  [API] 选定: act_id={act_id}")
-                if limits:
-                    log(f"  [API] limits: {json.dumps(limits, ensure_ascii=False)[:300]}")
-                break
+    if goods_config:
+        activity_id = int(goods_config.get("activity_id") or activity_id)
+        target_act_id = goods_config.get("act_id")
+        goods_limits = goods_config.get("goods_limits") or {}
+        goods_type = goods_config.get("goods_type") or ""
+        region_ids = goods_config.get("region_ids") or []
+        log(
+            f"  [API] 选定: activity_id={activity_id}, "
+            f"act_id={target_act_id}, type={goods_type}, "
+            f"regions={region_ids}, available={goods_config.get('available')}"
+        )
+        if goods_limits:
+            log(f"  [API] limits: {json.dumps(goods_limits, ensure_ascii=False)[:300]}")
 
     if not target_act_id and react_act_id:
         target_act_id = react_act_id
@@ -930,37 +1046,10 @@ async def main():
 
     if not target_act_id:
         log("⚠ 未获取到act_id!")
-        dry_run = True
-
-    # 从limits中提取关键参数(不再硬编码imageId!)
-    goods_type = ""
-    region_ids = []
 
     if goods_limits:
-        # imageId: {"any": 1} — 不硬编码，由discover_image_ids()动态发现
         image_id_info = goods_limits.get("imageId", {})
         log(f"  imageId配置: {image_id_info} (将动态发现，不硬编码)")
-
-        # 提取type
-        type_info = goods_limits.get("type", {})
-        if isinstance(type_info, dict):
-            constraint = type_info.get("constraint", {})
-            if isinstance(constraint, dict):
-                for area_val, type_list in constraint.get("value", {}).items():
-                    if isinstance(type_list, list) and type_list:
-                        goods_type = type_list[0]
-                        break
-        log(f"  type配置: {type_info} -> 使用: {goods_type}")
-
-        # 提取regionId
-        region_info = goods_limits.get("regionId", {})
-        if isinstance(region_info, dict):
-            constraint = region_info.get("constraint", {})
-            if isinstance(constraint, dict):
-                for area_val, region_list in constraint.get("value", {}).items():
-                    if isinstance(region_list, list):
-                        region_ids = region_list
-        log(f"  regionId配置: {region_info} -> 可用: {region_ids}")
 
     # ---- 发现imageId ----
     log("动态发现可用imageId...")
@@ -975,48 +1064,39 @@ async def main():
         log("=== DRY-RUN: 只查询不下单 ===")
 
         if target_act_id:
-            # check-available
-            for rid in REGION_PRIORITY:
+            check_regions = region_ids or REGION_PRIORITY
+            for rid in check_regions:
                 rname = REGIONS.get(rid, f"region{rid}")
                 log(f"  检查 {rname}({rid})...")
-                avail = await check_available(page, target_act_id, [rid])
+                avail = await check_available(page, activity_id, target_act_id, [rid])
                 log(f"  结果: {json.dumps(avail, ensure_ascii=False)[:300]}")
-
-            # prepare-do测试
-            log(f"  测试 prepare-do: act_id={target_act_id}")
-            pd = await prepare_do(page, target_act_id)
-            log(f"  结果: {json.dumps(pd, ensure_ascii=False)[:300]}")
-            
-            # 测试每种imageId策略的do-goods(用单地域测试)
-            log(f"  测试imageId策略...")
-            for strategy in image_id_strategies:
-                strategy_desc = "None(不带imageId)" if strategy is None else strategy
-                log(f"    策略: {strategy_desc}")
-                # 用上海地域测试
-                result = await do_goods(page, target_act_id, 4, strategy, goods_type)
-                code = result.get("code", "?")
-                msg = result.get("msg", "")
-                if result.get("success"):
-                    log(f"    ✓ 成功!")
-                elif code == 1100109:
-                    log(f"    ✗ 镜像不存在 — 此策略无效")
-                elif code == 1100136:
-                    log(f"    ✗ 售罄 — 非imageId问题")
-                elif code == 1101001:
-                    log(f"    ✗ 秒杀尚未开始 — 非imageId问题")
-                else:
-                    log(f"    ✗ code={code}, msg={msg}")
         else:
             log("  无act_id，无法测试")
 
+        log("  dry-run未发送prepare-do或do-goods下单请求")
         log("=== DRY-RUN 完成 ===")
+        await playwright.stop()
+        close_log()
+        return
+
+    missing_config = []
+    if not target_act_id:
+        missing_config.append("act_id")
+    if not goods_type:
+        missing_config.append("goods_type")
+    if not goods_limits:
+        missing_config.append("goods_limits")
+    if not region_ids:
+        missing_config.append("region_ids")
+    if missing_config:
+        log(f"⚠ 商品配置不完整({', '.join(missing_config)})，停止购买流程")
         await playwright.stop()
         close_log()
         return
 
     # ---- 等待整点 ----
     next_seckill = None
-    now = datetime.now()
+    now = server_now()
     for hour in SECKILL_HOURS:
         target = now.replace(hour=hour, minute=0, second=0, microsecond=0)
         if target > now:
@@ -1030,7 +1110,7 @@ async def main():
     if run_now:
         next_seckill = now + timedelta(seconds=3)
 
-    wait_seconds = (next_seckill - datetime.now()).total_seconds()
+    wait_seconds = (next_seckill - server_now()).total_seconds()
     log(f"下一场秒杀: {next_seckill.strftime('%H:%M:%S')} (等待{wait_seconds:.0f}秒)")
 
     # ---- 整点前30秒开始预操作 ----
@@ -1041,51 +1121,65 @@ async def main():
 
     # 重新查询商品信息（act_id可能变化）
     log("重新查询秒杀商品信息...")
-    goods_list = await query_seckill_by_date(page)
-    for item in goods_list:
-        if not isinstance(item, dict):
-            continue
-        gtype = item.get("product_name", "")
-        if isinstance(gtype, str) and "lighthouse" in gtype.lower():
-            act_id = item.get("act_id")
-            limits = item.get("$goods", {}).get("limits", {})
-            if act_id:
-                target_act_id = act_id
-                goods_limits = limits
-                log(f"  更新: act_id={act_id}")
-                break
+    goods_list = await query_seckill_by_date(page, activity_id)
+    refreshed_config = extract_goods_config(goods_list)
+    if not refreshed_config:
+        log("⚠ 刷新后未获取到轻量服务器商品配置，停止购买流程")
+        await playwright.stop()
+        close_log()
+        return
+
+    activity_id = int(refreshed_config.get("activity_id") or activity_id)
+    target_act_id = refreshed_config.get("act_id")
+    goods_limits = refreshed_config.get("goods_limits") or {}
+    goods_type = refreshed_config.get("goods_type") or ""
+    region_ids = refreshed_config.get("region_ids") or []
+    if not target_act_id or not goods_type or not goods_limits or not region_ids:
+        log("⚠ 刷新后的商品配置不完整，停止购买流程")
+        await playwright.stop()
+        close_log()
+        return
+    log(
+        f"  刷新配置: activity_id={activity_id}, act_id={target_act_id}, "
+        f"type={goods_type}, regions={region_ids}"
+    )
+    refreshed_image_ids = await discover_image_ids(page)
+    image_id_strategies = refreshed_image_ids or [None]
+
+    log("校准服务器时间...")
+    await get_server_time(page)
 
     # ---- 整点前5秒prepare-do ----
-    time_to_go = (next_seckill - datetime.now()).total_seconds()
+    time_to_go = (next_seckill - server_now()).total_seconds()
     if time_to_go > 5:
         log(f"整点前5秒开始prepare-do...")
         await asyncio.sleep(max(0, time_to_go - 5))
 
     log(f"⚡ prepare-do(预): act_id={target_act_id}")
-    pd_result = await prepare_do(page, target_act_id)
+    pd_result = await prepare_do(page, activity_id, target_act_id)
+    if pd_result.get("code") in TERMINAL_PREPARE_CODES:
+        log("⚠ prepare-do返回终止性结果，停止后续请求")
+        await playwright.stop()
+        close_log()
+        return
     if pd_result.get("success"):
         log("  ✓ prepare-do成功，等待整点...")
     else:
         log(f"  prepare-do(预): {pd_result}")
 
     # ---- 整点前0.5秒再prepare-do一次(确保令牌新鲜) ----
-    time_to_go = (next_seckill - datetime.now()).total_seconds()
+    time_to_go = (next_seckill - server_now()).total_seconds()
     if time_to_go > 0.5:
         log(f"整点前0.5秒再prepare-do...")
         await asyncio.sleep(max(0, time_to_go - 0.5))
-    
+
     log(f"⚡ prepare-do(临场): act_id={target_act_id}")
-    pd_result2 = await prepare_do(page, target_act_id)
-    if pd_result2.get("success"):
-        log("  ✓ 临场prepare-do成功!")
-        pd_result = pd_result2
-    elif pd_result2.get("code") == 1101001:
-        log("  ⚠ 临场prepare-do: 秒杀尚未开始(正常，等整点)")
-    else:
-        log(f"  临场prepare-do: {pd_result2}")
+    final_prepare_task = asyncio.create_task(
+        prepare_do(page, activity_id, target_act_id)
+    )
 
     # ---- 等待整点 ----
-    time_to_go = (next_seckill - datetime.now()).total_seconds()
+    time_to_go = (next_seckill - server_now()).total_seconds()
     if time_to_go > 0:
         await asyncio.sleep(max(0, time_to_go))
 
@@ -1093,8 +1187,14 @@ async def main():
     log("🔥🔥🔥 整点到达! 开始抢购! 🔥🔥🔥")
 
     # ---- v20核心: 整点瞬间极速请求 ----
-    # 确定参与轮询的地域
-    active_regions = region_ids if region_ids else REGION_PRIORITY
+    # 按配置优先级排序，首波只请求并发上限内的地域。
+    active_regions = ordered_regions(region_ids)
+    lightning_regions = region_batch(active_regions, 0)
+    if not lightning_regions:
+        log("⚠ 未找到可用地域，停止购买流程")
+        await playwright.stop()
+        close_log()
+        return
     
     # imageId策略索引
     strategy_idx = 0
@@ -1102,12 +1202,15 @@ async def main():
     strategy_desc = "None(不带imageId)" if current_image_id is None else current_image_id
     log(f"  首选imageId策略: {strategy_desc}")
     
-    # ★★★ 第一波: 不等prepare-do，直接发3地域do-goods(裸奔!) ★★★
+    # ★★★ 第一波: 不等prepare-do，直接发优先地域do-goods(裸奔!) ★★★
     # 理由: 有时服务器不校验prepare-do令牌，直接do-goods就能成功
     # 即使失败也就浪费1-2秒，但抢到就是抢到
-    log(f"⚡ 闪电波: 3地域裸do-goods(不等prepare-do)...")
+    log(
+        f"⚡ 闪电波: {len(lightning_regions)}地域裸do-goods"
+        f"(不等prepare-do): {lightning_regions}"
+    )
     lightning_results = await do_goods_batch(
-        page, target_act_id, active_regions,
+        page, activity_id, target_act_id, lightning_regions,
         current_image_id, goods_type
     )
     
@@ -1126,37 +1229,67 @@ async def main():
             log(f"★  imageId: {strategy_desc}")
             log(f"★  请去Chrome中完成支付!")
             log("★" * 40)
+            if not final_prepare_task.done():
+                final_prepare_task.cancel()
+                await asyncio.gather(final_prepare_task, return_exceptions=True)
             await page.evaluate(
                 "window.open('https://buy.cloud.tencent.com/order','_blank')")
             await playwright.stop()
             close_log()
             return
+
+    terminal_lightning = [
+        r for r in lightning_results
+        if r.get("code") in TERMINAL_DO_GOODS_CODES
+    ]
+    if terminal_lightning:
+        log("⚠ 闪电波返回终止性错误，停止后续重试")
+        if not final_prepare_task.done():
+            final_prepare_task.cancel()
+            await asyncio.gather(final_prepare_task, return_exceptions=True)
+        await playwright.stop()
+        close_log()
+        return
     
     # 闪电波是否全部售罄(说明确实抢完了)
     all_sold_lightning = all(r.get("sold_out") for r in lightning_results)
     if all_sold_lightning:
         elapsed_total = (time.time() - t_start) * 1000
-        log(f"  ⚡ 闪电波: 三地域均售罄 ({elapsed_total:.0f}ms)")
+        log(f"  ⚡ 闪电波: 所有首波地域均售罄 ({elapsed_total:.0f}ms)")
         # 但不放弃——可能有时序差，继续正式轮
-    
+
+    # 临场prepare-do不能阻塞首波，但首波返回后必须处理其终止性结果。
+    pd_result2 = await final_prepare_task
+    if pd_result2.get("code") in TERMINAL_PREPARE_CODES:
+        log("⚠ 临场prepare-do返回终止性结果，停止后续重试")
+        await playwright.stop()
+        close_log()
+        return
+
     # ★★★ 第二波: prepare-do + do-goods 并行轮询 ★★★
     batch_round = 0
     pd_result = {"success": False, "code": -1}  # 初始状态
     
     while batch_round < MAX_BATCH_ROUNDS:
         batch_round += 1
-        
+
+        batch_regions = region_batch(active_regions, batch_round)
         strategy_desc = "None(不带imageId)" if current_image_id is None else current_image_id
-        log(f"→ batch #{batch_round}: {len(active_regions)}地域并行, imageId={strategy_desc}")
+        log(
+            f"→ batch #{batch_round}: {len(batch_regions)}地域并行 "
+            f"{batch_regions}, imageId={strategy_desc}"
+        )
         
         # ★ 关键优化: prepare-do 和 do-goods 并行发出，不串行等待!
         # do-goods 即使 prepare-do 未完成也发出去——如果服务器要求 prepare-do
         # 先完成，那也只多浪费一个请求; 如果不要求，我们就省了610ms
-        pd_task = asyncio.create_task(prepare_do(page, target_act_id))
+        pd_task = asyncio.create_task(
+            prepare_do(page, activity_id, target_act_id)
+        )
         # 稍微给 prepare-do 一点先发优势(50ms)，但不等它完成
         await asyncio.sleep(0.05)
         batch_task = asyncio.create_task(do_goods_batch(
-            page, target_act_id, active_regions,
+            page, activity_id, target_act_id, batch_regions,
             current_image_id, goods_type
         ))
         
@@ -1204,6 +1337,18 @@ async def main():
             await playwright.stop()
             close_log()
             return
+
+        if pd_result.get("code") in TERMINAL_PREPARE_CODES:
+            log("⚠ prepare-do返回终止性结果，停止后续重试")
+            break
+
+        terminal_batch = [
+            r for r in batch_results
+            if r.get("code") in TERMINAL_DO_GOODS_CODES
+        ]
+        if terminal_batch:
+            log("⚠ do-goods返回终止性错误，停止后续重试")
+            break
         
         # ★★★ 全部镜像不存在 → 切换下一个imageId策略 ★★★
         if all_wrong_image:
@@ -1213,7 +1358,10 @@ async def main():
                 new_desc = "None(不带imageId)" if current_image_id is None else current_image_id
                 log(f"  ⚠ 全部镜像不存在! 切换imageId策略 → {new_desc}")
                 # 重新prepare-do(上次的可能已失效)
-                pd_result = await prepare_do(page, target_act_id)
+                pd_result = await prepare_do(page, activity_id, target_act_id)
+                if pd_result.get("code") in TERMINAL_PREPARE_CODES:
+                    log("⚠ 切换imageId后prepare-do返回终止性结果，停止重试")
+                    break
                 continue
             else:
                 log("  ✗ 所有imageId策略都失败(镜像不存在)，抢购失败")
@@ -1228,13 +1376,19 @@ async def main():
         if has_rate_limit:
             log("  ⚠ 408限流，等1秒后重试...")
             await asyncio.sleep(1.0)
-            pd_result = await prepare_do(page, target_act_id)
+            pd_result = await prepare_do(page, activity_id, target_act_id)
+            if pd_result.get("code") in TERMINAL_PREPARE_CODES:
+                log("⚠ 限流重试前prepare-do返回终止性结果，停止重试")
+                break
             continue
         
         # ★★★ 混合结果(有些售罄有些限流有些其他) → 重新prepare-do再试 ★★★
         log("  部分失败，重新prepare-do...")
         await asyncio.sleep(BATCH_INTERVAL)
-        pd_result = await prepare_do(page, target_act_id)
+        pd_result = await prepare_do(page, activity_id, target_act_id)
+        if pd_result.get("code") in TERMINAL_PREPARE_CODES:
+            log("⚠ 重试前prepare-do返回终止性结果，停止重试")
+            break
 
     elapsed_total = (time.time() - t_start) * 1000
     log(f"✗ 抢购失败 (总耗时 {elapsed_total:.0f}ms, {batch_round}轮)")
