@@ -65,10 +65,12 @@ BATCH_INTERVAL = 2.0
 TERMINAL_PREPARE_CODES = {1100104, 1100136}
 TERMINAL_DO_GOODS_CODES = {600001, 1100104}
 
-# imageId策略顺序:
-# None = 不发imageId(让服务器默认)
-# 字符串 = 具体镜像ID
-IMAGE_ID_STRATEGIES = [None]  # 会动态补充发现的imageId
+# 历史日志中稳定发现过的轻量应用镜像。
+# 当次页面/API发现结果始终优先；这些值只在发现失败时回退尝试。
+HISTORICAL_IMAGE_IDS = [
+    "lhbp-eqora508",
+    "lhbp-etg1zbmm",
+]
 
 # ============================================================
 # 日志
@@ -301,8 +303,18 @@ async def connect_chrome():
 
 async def discover_image_ids(page) -> list:
     """从多个来源发现可用的Lighthouse镜像ID。
-    返回策略列表: 发现的imageId优先, None(不带)放最后(会500但作为兜底)"""
-    strategies = []  # 不再默认None开头——None会导致500
+    返回策略列表: 当次发现的imageId优先，再追加历史回退值。
+
+    do-goods省略imageId会返回500，因此不再把None作为下单策略。
+    """
+    strategies = []
+
+    def add_image_id(image_id, source: str):
+        if not isinstance(image_id, str) or not image_id.startswith("lhbp-"):
+            return
+        if image_id not in strategies:
+            strategies.append(image_id)
+            log(f"  ★ {source}发现imageId: {image_id}")
     
     # ---- 策略1: 从React fiber深度搜索 ----
     log("  发现imageId: 从React fiber搜索...")
@@ -390,10 +402,8 @@ async def discover_image_ids(page) -> list:
         log(f"  ⚠ React fiber搜索异常: {e}")
         react_ids = []
     if react_ids:
-        for id in react_ids:
-            if id not in strategies:
-                strategies.append(id)
-                log(f"  ★ React fiber发现imageId: {id}")
+        for image_id in react_ids:
+            add_image_id(image_id, "React fiber")
     
     # ---- 策略2: 从Lighthouse镜像API查询 ----
     log("  发现imageId: 从Lighthouse API查询...")
@@ -466,19 +476,22 @@ async def discover_image_ids(page) -> list:
             discovered = extract_image_ids(data)
             # 只保留lhbp开头的(轻量应用镜像)
             lhbp_ids = [id for id in discovered if id.startswith("lhbp")]
-            for id in lhbp_ids:
-                if id not in strategies:
-                    strategies.append(id)
-                    log(f"  ★ Lighthouse API发现imageId: {id} (region={region_api_name})")
+            for image_id in lhbp_ids:
+                add_image_id(
+                    image_id,
+                    f"Lighthouse API(region={region_api_name})",
+                )
     
     # ---- 策略3: 从网络请求拦截 ----
     # 在整点前的页面交互中，如果用户点了购买弹窗，
     # 我们可以拦截do-goods请求提取imageId
     # (这里只是预留，实际在抢购时动态捕获)
     
-    # None(不带imageId)放最后——实测会返回500，但作为最终兜底
-    if None not in strategies:
-        strategies.append(None)
+    # 当次发现失败时使用历史值。若已失效，接口会返回1100109并切换下一个策略。
+    for image_id in HISTORICAL_IMAGE_IDS:
+        if image_id not in strategies:
+            strategies.append(image_id)
+            log(f"  ★ 历史回退imageId: {image_id}")
     
     log(f"  imageId策略列表: {strategies}")
     return strategies
@@ -701,7 +714,15 @@ async def prepare_do(page, activity_id, act_id) -> dict:
 
 async def do_goods(page, activity_id, act_id, region_id: int,
                    image_id=None, goods_type: str = "") -> dict:
-    """发送do-goods下单请求。image_id=None时不带imageId字段。"""
+    """发送带有效Lighthouse镜像ID的do-goods下单请求。"""
+    if not isinstance(image_id, str) or not image_id.startswith("lhbp-"):
+        log("  ⚠ 跳过do-goods：缺少有效的lhbp-* imageId")
+        return {
+            "success": False,
+            "error": "missing valid imageId",
+            "region_id": region_id,
+        }
+
     goods_param = {
         "zone": "",
         "timeSpanUnit": "12m",
@@ -711,9 +732,8 @@ async def do_goods(page, activity_id, act_id, region_id: int,
         "area": 1,
         "BlueprintId": "LINUX_UNIX",
         "regionId": region_id,
+        "imageId": image_id,
     }
-    if image_id is not None and image_id != "":
-        goods_param["imageId"] = image_id
     if goods_type:
         goods_param["type"] = goods_type
 
@@ -784,9 +804,18 @@ async def do_goods_batch(page, activity_id, act_id, region_ids: list,
                          image_id=None, goods_type: str = "") -> list:
     """并行发送多个地域的do-goods请求。
     用Promise.all在浏览器内同时发3个fetch，比串行快3倍。
-    
-    image_id=None时不带imageId字段。
     """
+    if not isinstance(image_id, str) or not image_id.startswith("lhbp-"):
+        log("  ⚠ 跳过do-goods：缺少有效的lhbp-* imageId")
+        return [
+            {
+                "success": False,
+                "error": "missing valid imageId",
+                "region_id": region_id,
+            }
+            for region_id in region_ids
+        ]
+
     # 构建每个地域的请求体
     requests_data = []
     for region_id in region_ids:
@@ -800,8 +829,7 @@ async def do_goods_batch(page, activity_id, act_id, region_ids: list,
             "BlueprintId": "LINUX_UNIX",
             "regionId": region_id,
         }
-        if image_id is not None and image_id != "":
-            goods_param["imageId"] = image_id
+        goods_param["imageId"] = image_id
         if goods_type:
             goods_param["type"] = goods_type
 
@@ -1054,9 +1082,6 @@ async def main():
     # ---- 发现imageId ----
     log("动态发现可用imageId...")
     image_id_strategies = await discover_image_ids(page)
-    # 确保至少有一个策略(兜底None)
-    if not image_id_strategies:
-        image_id_strategies.append(None)
 
     # ---- dry-run ----
     if dry_run:
@@ -1144,7 +1169,12 @@ async def main():
         f"type={goods_type}, regions={region_ids}"
     )
     refreshed_image_ids = await discover_image_ids(page)
-    image_id_strategies = refreshed_image_ids or [None]
+    image_id_strategies = refreshed_image_ids
+    if not image_id_strategies:
+        log("⚠ 未发现有效lhbp-* imageId，停止购买流程")
+        await playwright.stop()
+        close_log()
+        return
 
     log("校准服务器时间...")
     await get_server_time(page)
@@ -1198,8 +1228,8 @@ async def main():
     
     # imageId策略索引
     strategy_idx = 0
-    current_image_id = image_id_strategies[0] if image_id_strategies else None
-    strategy_desc = "None(不带imageId)" if current_image_id is None else current_image_id
+    current_image_id = image_id_strategies[0]
+    strategy_desc = current_image_id
     log(f"  首选imageId策略: {strategy_desc}")
     
     # ★★★ 第一波: 不等prepare-do，直接发优先地域do-goods(裸奔!) ★★★
@@ -1274,7 +1304,7 @@ async def main():
         batch_round += 1
 
         batch_regions = region_batch(active_regions, batch_round)
-        strategy_desc = "None(不带imageId)" if current_image_id is None else current_image_id
+        strategy_desc = current_image_id
         log(
             f"→ batch #{batch_round}: {len(batch_regions)}地域并行 "
             f"{batch_regions}, imageId={strategy_desc}"
@@ -1355,8 +1385,7 @@ async def main():
             strategy_idx += 1
             if strategy_idx < len(image_id_strategies):
                 current_image_id = image_id_strategies[strategy_idx]
-                new_desc = "None(不带imageId)" if current_image_id is None else current_image_id
-                log(f"  ⚠ 全部镜像不存在! 切换imageId策略 → {new_desc}")
+                log(f"  ⚠ 全部镜像不存在! 切换imageId策略 → {current_image_id}")
                 # 重新prepare-do(上次的可能已失效)
                 pd_result = await prepare_do(page, activity_id, target_act_id)
                 if pd_result.get("code") in TERMINAL_PREPARE_CODES:
